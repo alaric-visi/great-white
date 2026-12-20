@@ -1,0 +1,152 @@
+:root {
+  box-sizing: border-box;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  color-scheme: light;
+  --mode: 0;
+  --water-top: #9edcef;
+  --water-mid: #1f7aa3;
+  --water-deep: #052640;
+  --ink: #04263b;
+  --ink-soft: rgba(4, 38, 59, 0.78);
+  --chip: rgba(236, 249, 255, 0.84);
+  --chip-ink: #04263b;
+  --chip-edge: rgba(255, 255, 255, 0.9);
+  --accent: #c0101f;
+  --accent-ink: #ffffff;
+  --flash: rgba(150, 0, 12, 0.6);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --mode: 1;
+    --water-top: #1d4166;
+    --water-mid: #08203a;
+    --water-deep: #010810;
+    --ink: #e4f5ff;
+    --ink-soft: rgba(228, 245, 255, 0.76);
+    --chip: rgba(6, 22, 40, 0.8);
+    --chip-ink: #e4f5ff;
+    --chip-edge: rgba(120, 200, 255, 0.26);
+    --accent: #e0303c;
+    --accent-ink: #ffffff;
+    --flash: rgba(120, 0, 10, 0.65);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --mode: 1;
+  --water-top: #1d4166;
+  --water-mid: #08203a;
+  --water-deep: #010810;
+  --ink: #e4f5ff;
+  --ink-soft: rgba(228, 245, 255, 0.76);
+  --chip: rgba(6, 22, 40, 0.8);
+  --chip-ink: #e4f5ff;
+  --chip-edge: rgba(120, 200, 255, 0.26);
+  --accent: #e0303c;
+  --accent-ink: #ffffff;
+  --flash: rgba(120, 0, 10, 0.65);
+}
+html { height: 100%; scroll-padding-top: env(safe-area-inset-top, 0px); }
+body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: var(--water-deep);
+  color: var(--ink);
+  font-family: "Archivo", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+}
+#stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: linear-gradient(180deg, var(--water-top) 0%, var(--water-mid) 40%, var(--water-deep) 100%);
+}
+#stage canvas {
+  position: absolute;
+  top: 0; left: 0;
+  width: 100%; height: 100%;
+  display: block;
+  touch-action: none;
+  outline: none;
+}
+.vignette, .flash {
+  position: absolute;
+  top: 0; left: 0; right: 0; bottom: 0;
+  pointer-events: none;
+}
+.vignette { background: radial-gradient(130% 100% at 50% 35%, transparent 52%, rgba(0, 10, 22, 0.5) 100%); }
+.flash { opacity: 0; background: radial-gradient(120% 95% at 50% 50%, transparent 35%, var(--flash) 100%); }
+.bar {
+  position: absolute;
+  left: 0; right: 0; bottom: 0;
+  padding: 0 clamp(12px, 3vw, 28px) clamp(12px, 3vw, 24px);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  pointer-events: none;
+}
+.hint {
+  margin: 0;
+  padding: 9px 15px;
+  border-radius: 14px;
+  font-size: 15px;
+  line-height: 1.35;
+  max-width: 32em;
+  color: var(--chip-ink);
+  background: var(--chip);
+  border: 1px solid var(--chip-edge);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  transition: opacity 0.7s ease, transform 0.7s ease;
+}
+.hint.gone { opacity: 0; transform: translateY(8px); }
+.actions { display: flex; gap: 8px; margin-left: auto; pointer-events: auto; }
+.btn {
+  appearance: none;
+  -webkit-appearance: none;
+  font: inherit;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--chip-ink);
+  background: var(--chip);
+  border: 1px solid var(--chip-edge);
+  padding: 10px 18px;
+  border-radius: 10px;
+  cursor: pointer;
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  transition: transform 0.15s ease;
+}
+.btn:active { transform: translateY(1px) scale(0.97); }
+.btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.btn.primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+.sr-only {
+  position: absolute;
+  width: 1px; height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.fallback {
+  position: absolute;
+  top: 0; left: 0; right: 0; bottom: 0;
+  display: grid;
+  place-items: center;
+  padding: 32px;
+  text-align: center;
+  font-size: 17px;
+}
+@media (max-width: 560px) {
+  .hint { font-size: 14px; }
+  .btn { padding: 9px 13px; font-size: 15px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hint, .btn { transition: none; }
+}

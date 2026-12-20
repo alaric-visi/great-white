@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Great white</title>
+</head>
+<body>
+<div id="stage">
+  <div class="vignette" aria-hidden="true"></div>
+  <div class="flash" id="flash" aria-hidden="true"></div>
+  <div class="bar">
+    <p class="hint" id="hint">Tap the surface to put a seal there, or tap the shark to make it charge.</p>
+    <div class="actions">
+      <button class="btn" id="chargeBtn" type="button">Make it charge</button>
+      <button class="btn primary" id="sealBtn" type="button">Add a seal</button>
+    </div>
+  </div>
+  <p class="sr-only" id="live" aria-live="polite"></p>
+</div>
+<script type="module" src="/src/main.ts"></script>
+</body>
+</html>
