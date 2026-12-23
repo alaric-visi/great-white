@@ -17,8 +17,10 @@ export function createEffects(deps: { surface: Surface; bubbles: Bubbles; foam: 
     const nf = Math.round(70 * power), nb = Math.round(120 * power);
     for (let i = 0; i < nf; i++) {
       const a = rand() * TAU, r = Math.sqrt(rand()) * 1.2 * power, sp = rr(0.3, 1.8) * power;
-      foam.spawn(x + Math.cos(a) * r, -0.05, z + Math.sin(a) * r, Math.cos(a) * sp, 0, Math.sin(a) * sp,
-        rr(2.5, 5.5), rr(0.3, 0.6), rr(1.2, 2.6) * power, rr(0.5, 0.9), 1.1, 0);
+      foam.spawn({
+        x: x + Math.cos(a) * r, y: -0.05, z: z + Math.sin(a) * r, vx: Math.cos(a) * sp, vy: 0, vz: Math.sin(a) * sp,
+        life: rr(2.5, 5.5), s0: rr(0.3, 0.6), s1: rr(1.2, 2.6) * power, a: rr(0.5, 0.9), drag: 1.1, rise: 0,
+      });
     }
     for (let i = 0; i < nb; i++) {
       const a = rand() * TAU, r = Math.sqrt(rand()) * 1.5 * power;
@@ -29,9 +31,12 @@ export function createEffects(deps: { surface: Surface; bubbles: Bubbles; foam: 
 
   function bleed(p: THREE.Vector3, n: number, power: number): void {
     for (let i = 0; i < n; i++) {
-      blood.spawn(p.x + rr(-0.25, 0.25) * power, p.y + rr(-0.2, 0.2) * power, p.z + rr(-0.25, 0.25) * power,
-        rr(-1, 1) * power, rr(-0.5, 0.8) * power, rr(-1, 1) * power,
-        rr(7, 13), rr(0.25, 0.5) * (0.6 + 0.4 * power), rr(1.6, 3.2) * (0.6 + 0.4 * power), rr(0.3, 0.55), 0.9, 0.03);
+      const size = 0.6 + 0.4 * power;
+      blood.spawn({
+        x: p.x + rr(-0.25, 0.25) * power, y: p.y + rr(-0.2, 0.2) * power, z: p.z + rr(-0.25, 0.25) * power,
+        vx: rr(-1, 1) * power, vy: rr(-0.5, 0.8) * power, vz: rr(-1, 1) * power,
+        life: rr(7, 13), s0: rr(0.25, 0.5) * size, s1: rr(1.6, 3.2) * size, a: rr(0.3, 0.55), drag: 0.9, rise: 0.03,
+      });
     }
   }
 

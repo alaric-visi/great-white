@@ -1,52 +1,59 @@
 import * as THREE from 'three';
-import { TAU, smoothstep } from '../util/math';
-import { rand, rr } from '../util/random';
+import { KEY_DIR, water } from './water';
 
-export interface SunRay {
-  mesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
-  base: number;
-  ph: number;
-  sp: number;
-  rot: number;
-}
+// Curtains of light at increasing depth. Each is a full-width sheet whose brightness comes from
+// noise read along the direction of the sun, so the beams line up with the caustics and shadows.
+const SHEETS = [-2.5, -7, -12, -18];
 
-/** Soft vertical beam painted on a 2D canvas. */
-function paintRay(): THREE.CanvasTexture {
-  const W = 64, H = 256;
-  const c = document.createElement('canvas');
-  c.width = W;
-  c.height = H;
-  const g = c.getContext('2d');
-  if (!g) throw new Error('2D canvas is not available');
-  const img = g.createImageData(W, H), d = img.data;
-  for (let y = 0; y < H; y++) {
-    for (let x = 0; x < W; x++) {
-      const u = ((x + 0.5) / W) * 2 - 1, v = (y + 0.5) / H;
-      const prof = Math.exp(-u * u * 4.5) * (1 - smoothstep(0.85, 1, Math.abs(u)));
-      const fall = Math.pow(1 - v, 1.6) * smoothstep(0, 0.08, v);
-      const i = (y * W + x) * 4;
-      d[i] = d[i + 1] = d[i + 2] = 255;
-      d[i + 3] = Math.round(255 * prof * fall);
-    }
-  }
-  g.putImageData(img, 0, 0);
-  return new THREE.CanvasTexture(c);
-}
+/** Slanted shafts of sunlight that drift, split and fade. */
+export function createRays(scene: THREE.Scene) {
+  const uniforms = {
+    uTime: water.uTime,
+    uNoise: water.uNoise,
+    uColor: { value: new THREE.Color() },
+    uOpacity: { value: 0.1 },
+  };
+  const material = new THREE.ShaderMaterial({
+    uniforms,
+    vertexShader: /* glsl */ `
+      varying vec3 vWorld;
+      varying float vDist;
+      void main() {
+        vec4 w = modelMatrix * instanceMatrix * vec4(position, 1.0);
+        vWorld = w.xyz;
+        vec4 mv = viewMatrix * w;
+        vDist = -mv.z;
+        gl_Position = projectionMatrix * mv;
+      }`,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform sampler2D uNoise;
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      varying vec3 vWorld;
+      varying float vDist;
+      void main() {
+        float depth = -vWorld.y;
+        float x = vWorld.x + depth * ${(0.32 - KEY_DIR.x / KEY_DIR.y).toFixed(3)};
+        x /= 1.0 + depth * 0.03; // beams spread as they go down
+        float row = vWorld.z * 0.137;
+        float broad = texture2D(uNoise, vec2(x * 0.02 + uTime * 0.0021, row + uTime * 0.004)).r;
+        float thin = texture2D(uNoise, vec2(x * 0.085 - uTime * 0.0045, row * 1.7 + uTime * 0.007)).r;
+        float beam = smoothstep(0.42, 0.8, broad * 0.6 + thin * 0.5);
+        beam *= smoothstep(0.0, 1.6, depth) * exp(-depth * 0.2);
+        beam *= 1.0 - smoothstep(14.0, 24.0, abs(vWorld.x));
+        gl_FragColor = vec4(uColor, beam * uOpacity * exp(-vDist * 0.02));
+      }`,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+  const mesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(50, 11).translate(0, -5.5, 0), material, SHEETS.length);
+  SHEETS.forEach((z, i) => mesh.setMatrixAt(i, new THREE.Matrix4().makeTranslation(0, 0, z)));
+  mesh.frustumCulled = false;
+  scene.add(mesh);
 
-/** Slanted shafts of sunlight. Their colour and flicker are driven by the theme. */
-export function createRays(scene: THREE.Scene): SunRay[] {
-  const tex = paintRay();
-  const rays: SunRay[] = [];
-  for (let i = 0; i < 7; i++) {
-    const material = new THREE.MeshBasicMaterial({
-      map: tex, color: 0xffffff, transparent: true, opacity: 0.1,
-      blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
-    });
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(rr(1.2, 3.4), 17), material);
-    mesh.position.set(-13 + i * 4.3 + rr(-1, 1), -8.4, rr(-13, -3));
-    mesh.rotation.z = 0.3 + rr(-0.05, 0.05);
-    scene.add(mesh);
-    rays.push({ mesh, base: rr(0.07, 0.16), ph: rand() * TAU, sp: rr(0.25, 0.6), rot: mesh.rotation.z });
-  }
-  return rays;
+  /** Draws only the nearest sheets, to save fill rate on slower machines. */
+  const setSheets = (n: number): void => { mesh.count = Math.min(n, SHEETS.length); };
+  return { uniforms, setSheets };
 }

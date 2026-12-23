@@ -79,6 +79,7 @@ export interface SharkDeps {
   effects: Effects;
   sparks: ParticlePool;
   sand: SandUniforms;
+  key: THREE.DirectionalLight;
   theme: Theme;
   rocks: Rock[];
   feedback: Feedback;
@@ -87,10 +88,49 @@ export interface SharkDeps {
 
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
 
+/** How hard the shark swims and turns in a given mode. */
+interface Drive {
+  /** Speed it is trying to reach. */
+  want: number;
+  /** Fastest turn, how strongly it corrects its heading, and how quickly the turn builds. */
+  maxRate: number;
+  gain: number;
+  resp: number;
+  accel: number;
+  decel: number;
+  /** How tightly its velocity follows its heading. */
+  velK: number;
+  pitchMax: number;
+  allowSurface: boolean;
+  allowNear: boolean;
+  /** Pectoral fins drop when it is agitated. */
+  agitated: boolean;
+}
+
+const CRUISE: Drive = {
+  want: 1.6, maxRate: 0.42, gain: 0.9, resp: 2.6, accel: 0.8, decel: 0.9, velK: 4, pitchMax: 0.45,
+  allowSurface: false, allowNear: false, agitated: false,
+};
+const VEER: Drive = { ...CRUISE, want: 4.5, maxRate: 1.9, gain: 3, resp: 7, accel: 3, decel: 7, velK: 6, pitchMax: 0.8, allowNear: true };
+
+const DRIVES = {
+  patrol: CRUISE,
+  glide: { ...CRUISE, want: 1.15 },
+  stalk: { ...CRUISE, want: 2.4, maxRate: 0.6, gain: 1.1, resp: 3.2, accel: 1.2, decel: 1, pitchMax: 0.7 },
+  strike: { ...CRUISE, want: 9.5, maxRate: 1.5, gain: 3.2, resp: 7, accel: 7.5, decel: 4, velK: 8, pitchMax: 1.45, allowSurface: true, agitated: true },
+  breach: { ...CRUISE, agitated: true },
+  thrash: { ...CRUISE, want: 0.8, maxRate: 0.5, gain: 1, resp: 3, accel: 1.5, decel: 5, velK: 3, pitchMax: 0.6, agitated: true },
+  charge: { ...CRUISE, want: 2.6, maxRate: 1.4, gain: 2.4, resp: 5.5, accel: 5.5, decel: 3, velK: 6, pitchMax: 0.9, allowNear: true, agitated: true },
+  veer: VEER,
+  veerHard: { ...VEER, agitated: true },
+  lunge: { ...CRUISE, want: 7, maxRate: 1.6, gain: 3, resp: 6.5, accel: 6.5, decel: 4, velK: 7, pitchMax: 1.0, agitated: true },
+  recover: { ...CRUISE, want: 2.4, maxRate: 0.6, gain: 1, resp: 3, accel: 1, decel: 2.5, pitchMax: 0.5 },
+} satisfies Record<string, Drive>;
+
 export type Shark = ReturnType<typeof createShark>;
 
 export function createShark(deps: SharkDeps) {
-  const { scene, camera, view, model, points, seals, school, effects, sparks, sand, theme, rocks, feedback: fx, say } = deps;
+  const { scene, camera, view, model, points, seals, school, effects, sparks, sand, key, theme, rocks, feedback: fx, say } = deps;
   const { biteW, snoutW, tailW } = points;
 
   const S: SharkState = {
@@ -108,6 +148,7 @@ export function createShark(deps: SharkDeps) {
   const dDes = new THREE.Vector3(), tq = new THREE.Vector3(), tR = new THREE.Vector3(), tF = new THREE.Vector3();
   const tV = new THREE.Vector3(), probe = new THREE.Vector3(), avoidV = new THREE.Vector3(), camFwd = new THREE.Vector3();
   const qT = new THREE.Quaternion(), qB = new THREE.Quaternion(), qL = new THREE.Quaternion();
+  const chargeDrive: Drive = { ...DRIVES.charge }; // its speed depends on how well it is lined up
   const mB = new THREE.Matrix4(), eL = new THREE.Euler(0, 0, 0, 'YZX');
 
   // ─── Steering helpers ─────────────────────────────────────────────────
@@ -122,7 +163,7 @@ export function createShark(deps: SharkDeps) {
   // Fish turn by yawing flat and pitching only a little, so steering is split
   // into a yaw rate (about world up) and a capped pitch rate. Each rate eases
   // toward what the heading error asks for: a damped spring on the heading.
-  function steer(dir: THREE.Vector3, maxRate: number, gain: number, resp: number, dt: number, pitchMax: number): void {
+  function steer(dir: THREE.Vector3, { maxRate, gain, resp, pitchMax }: Drive, dt: number): void {
     let yw = 0, pw = 0;
     const L = dir.length();
     if (L > 1e-6) {
@@ -133,9 +174,8 @@ export function createShark(deps: SharkDeps) {
       const pT = clamp(Math.asin(clamp(dir.y / L, -1, 1)), -pitchMax, pitchMax);
       pw = clamp((pT - Math.asin(clamp(S.head.y, -1, 1))) * gain, -maxRate * 0.8, maxRate * 0.8);
     }
-    const k = 1 - Math.exp(-resp * dt);
-    S.yawW += (yw - S.yawW) * k;
-    S.pitchW += (pw - S.pitchW) * k;
+    S.yawW = damp(S.yawW, yw, resp, dt);
+    S.pitchW = damp(S.pitchW, pw, resp, dt);
     tR.crossVectors(WORLD_UP, S.head);
     if (tR.lengthSq() < 1e-8) tR.crossVectors(S.up, S.head);
     tR.normalize();
@@ -204,16 +244,14 @@ export function createShark(deps: SharkDeps) {
   const freeSeal = (): Seal | null => seals.list.find((s) => !s.held) ?? null;
 
   function startStalk(s: Seal): void {
-    S.mode = 'stalk';
+    enter('stalk');
     S.seal = s;
-    S.t = 0;
     S.glide = 0;
     S.side = S.pos.x < s.pos.x ? -1 : 1;
   }
 
   function toPatrol(): void {
-    S.mode = 'patrol';
-    S.t = 0;
+    enter('patrol');
     S.jawRate = 4;
     S.eyeT = 0;
     S.seal = null;
@@ -225,8 +263,7 @@ export function createShark(deps: SharkDeps) {
   /** Sends the shark straight at the camera. */
   function charge(): void {
     if (S.mode === 'breach' || S.mode === 'thrash') return;
-    S.mode = 'charge';
-    S.t = 0;
+    enter('charge');
     S.glide = 0;
     say('The shark is charging the camera.');
   }
@@ -234,8 +271,7 @@ export function createShark(deps: SharkDeps) {
   /** Makes the shark snap at a point in the water. */
   function lunge(p: THREE.Vector3): void {
     if (S.mode === 'breach' || S.mode === 'thrash' || S.mode === 'strike') return;
-    S.mode = 'lunge';
-    S.t = 0;
+    enter('lunge');
     S.glide = 0;
     S.target.set(clamp(p.x, -15, 15), clamp(p.y, SAND_Y + 1.5, -1.2), clamp(p.z, -18, view.camBase.z - 6));
   }
@@ -246,8 +282,7 @@ export function createShark(deps: SharkDeps) {
     s.panic = 0;
     scene.remove(s.g);
     model.root.add(s.g);
-    S.mode = 'breach';
-    S.t = 0;
+    enter('breach');
     S.above = false;
     S.snoutAbove = false;
     S.vel.copy(S.head).multiplyScalar(Math.max(S.speed, 8.5));
@@ -274,198 +309,230 @@ export function createShark(deps: SharkDeps) {
     say('The shark took the seal.');
   }
 
-  // ─── Per-frame update ─────────────────────────────────────────────────
-  function update(dt: number, t: number): void {
-    S.t += dt;
-    let want = 1.6, maxRate = 0.42, gain = 0.9, resp = 2.6, accel = 0.8, decel = 0.9, velK = 4, pitchMax = 0.45;
-    let allowSurface = false, allowNear = false, agitated = false;
-    dDes.set(0, 0, 0);
-    switch (S.mode) {
-      case 'patrol': {
-        S.wpT += dt;
-        tq.subVectors(S.wp, S.pos);
-        if (tq.length() < 3.2 || (tq.dot(S.head) < 0 && Math.hypot(tq.x, tq.z) < 6) || S.wpT > 16) nextWaypoint();
-        dDes.subVectors(S.wp, S.pos);
-        const h = Math.hypot(dDes.x, dDes.z);
-        dDes.y = clamp(dDes.y, -0.3 * h, 0.3 * h);
-        // swim, then coast: great whites glide on a slight descent between bouts of tail beats
-        S.glideIn -= dt;
-        if (S.glideIn <= 0 && S.glide <= 0) { S.glide = rr(2.5, 4.5); S.glideIn = rr(9, 16); }
-        if (S.glide > 0) { S.glide -= dt; want = 1.15; dDes.y -= 0.12 * h; }
-        S.jawT = 0.1 + 0.06 * Math.sin(S.t * 0.5);
-        S.wait -= dt;
-        const s = freeSeal();
-        if (s && S.wait <= 0) startStalk(s);
-        break;
-      }
-      case 'stalk': {
-        const s = S.seal;
-        if (!s || s.held || seals.list.indexOf(s) < 0) { toPatrol(); break; }
-        S.target.set(clamp(s.pos.x + S.side * 3.4, -12, 12), SAND_Y + 3.4, s.pos.z - 3.2);
-        dDes.subVectors(S.target, S.pos);
-        want = 2.4; maxRate = 0.6; gain = 1.1; resp = 3.2; accel = 1.2; decel = 1; pitchMax = 0.7;
-        S.jawT = 0.05;
-        if (S.pos.distanceTo(S.target) < 2.4 || S.t > 7) { S.mode = 'strike'; S.t = 0; }
-        break;
-      }
-      case 'strike': {
-        const s = S.seal;
-        if (!s || s.held || seals.list.indexOf(s) < 0) { toPatrol(); break; }
-        S.target.copy(s.pos);
-        S.target.y -= 0.1;
-        dDes.subVectors(S.target, snoutW);
-        want = 9.5; maxRate = 1.5; gain = 3.2; resp = 7; accel = 7.5; decel = 4; velK = 8; pitchMax = 1.45;
-        allowSurface = true; agitated = true;
-        const d = snoutW.distanceTo(S.target);
-        S.jawT = d < 3.6 ? 1 : 0.1; S.jawRate = 8; S.eyeT = d < 4.5 ? 1 : 0;
-        if (d < 7) s.panic = 1;
-        if (biteW.distanceTo(s.pos) < 1.1 || d < 0.7) { grab(s); break; }
-        if (S.t > 5) toPatrol();
-        break;
-      }
-      case 'breach':
-        agitated = true;
-        break;
-      case 'thrash': {
-        dDes.set(S.head.x, -0.08, S.head.z);
-        want = 0.8; maxRate = 0.5; gain = 1; resp = 3; accel = 1.5; decel = 5; velK = 3; pitchMax = 0.6;
-        agitated = true;
-        if (S.t > 1.8 && S.held) consume();
-        if (S.t > 2.8) toPatrol();
-        break;
-      }
-      case 'charge': {
-        // aim at a point on the camera's line of sight that slides in as it closes,
-        // so it swings onto the lens axis first and the last rush is head-on
-        camera.getWorldDirection(camFwd);
-        const d = snoutW.distanceTo(camera.position);
-        S.target.copy(camera.position).addScaledVector(camFwd, clamp(d * 0.55, 1.6, 9));
-        S.target.y -= 0.35;
-        dDes.subVectors(S.target, snoutW);
-        const align = S.head.dot(tq.copy(dDes).normalize());
-        want = lerp(2.6, 7.5, smoothstep(0.55, 0.92, align)); maxRate = 1.4; gain = 2.4; resp = 5.5; accel = 5.5; decel = 3; velK = 6; pitchMax = 0.9;
-        allowNear = true; agitated = true;
-        S.jawT = d < 6.5 && align > 0.8 ? 1 : 0; S.jawRate = 7; S.eyeT = d < 7.5 ? 1 : 0;
-        if (d < 2.4 + 0.1 * S.speed) {
-          S.jawT = 0; S.jawRate = 30; fx.shake = 0.5; fx.flash = 0.55;
-          effects.bubbleBurst(snoutW, 26, 0.4, 1);
-          school.eatNear(biteW, 1.2);
-          S.side = S.pos.x >= camera.position.x ? 1 : -1;
-          S.mode = 'veer'; S.t = 0;
-        } else if (S.t > 7) toPatrol();
-        break;
-      }
-      case 'veer': {
-        S.target.set(camera.position.x + S.side * 8, camera.position.y - 2.5, camera.position.z - 7);
-        dDes.subVectors(S.target, S.pos);
-        want = 4.5; maxRate = 1.9; gain = 3; resp = 7; accel = 3; decel = 7; velK = 6; pitchMax = 0.8;
-        allowNear = true; agitated = S.t < 0.6;
-        if (S.t > 0.35) S.eyeT = 0;
-        if (S.t > 2) toPatrol();
-        break;
-      }
-      case 'lunge': {
-        dDes.subVectors(S.target, snoutW);
-        want = 7; maxRate = 1.6; gain = 3; resp = 6.5; accel = 6.5; decel = 4; velK = 7; pitchMax = 1.0;
-        agitated = true;
-        const d = snoutW.distanceTo(S.target);
-        S.jawT = d < 2.6 ? 1 : 0; S.jawRate = 9; S.eyeT = d < 3 ? 1 : 0;
-        if (d < 0.8 || S.t > 2.6) { S.jawT = 0; S.jawRate = 26; S.mode = 'recover'; S.t = 0; }
-        break;
-      }
-      case 'recover': {
-        dDes.set(S.head.x, 0, S.head.z);
-        want = 2.4; maxRate = 0.6; gain = 1; resp = 3; accel = 1; decel = 2.5; pitchMax = 0.5;
-        if (S.t > 1.2) toPatrol();
-        break;
-      }
-    }
+  // ─── One handler per mode ─────────────────────────────────────────────
+  // Each one sets dDes (where to go), may switch mode, and returns how hard to swim this frame.
+  const sealGone = (s: Seal | null): s is null => !s || s.held || seals.list.indexOf(s) < 0;
 
-    if (S.mode === 'breach') {
-      // ballistic once enough of the body is out of the water
-      if (S.pos.y > -1.4) S.vel.y -= 9.8 * dt;
-      else S.vel.multiplyScalar(Math.exp((S.vel.y < 0 ? -2.4 : -0.5) * dt));
-      S.pos.addScaledVector(S.vel, dt);
-      S.speed = S.vel.length();
-      S.acc = 0;
-      if (S.speed > 0.1) faceTowards(tV.copy(S.vel).divideScalar(S.speed), 6, dt);
-      levelUp(dt, 1.5);
-      if (S.pos.y > -0.5) S.spin = Math.min(S.spin + dt * 2.4, 1.6);
-      if (snoutW.y > 0 && !S.snoutAbove) { S.snoutAbove = true; effects.surfaceSplash(snoutW.x, snoutW.z, 1.1); }
-      const above = S.pos.y > 0;
-      if (S.above && !above && S.vel.y < 0) { effects.surfaceSplash(S.pos.x, S.pos.z, 1.7); fx.shake = Math.max(fx.shake, 0.14); }
-      S.above = above;
-      if ((S.vel.y < 0 && S.pos.y < -2) || (S.t > 1.2 && S.pos.y < -1.4 && !S.snoutAbove) || S.t > 6) { S.mode = 'thrash'; S.t = 0; }
-    } else {
-      dDes.normalize().add(avoidance(avoidV, allowSurface, allowNear));
-      steer(dDes, maxRate, gain, resp, dt, pitchMax);
-      levelUp(dt, 1.2);
-      const aT = clamp((want - S.speed) * 1.8, -decel, accel);
-      S.acc = damp(S.acc, aT, 5, dt);
-      S.speed = Math.max(0.2, S.speed + S.acc * dt);
-      const surge = 1 + 0.03 * S.A * Math.sin(2 * S.phase); // each tail stroke gives a small push
-      S.vel.lerp(tV.copy(S.head).multiplyScalar(S.speed * surge), 1 - Math.exp(-velK * dt));
-      const zLim = view.camBase.z - 3.3; // soft stop in front of the lens instead of a hard wall
-      if (S.pos.z > zLim) S.vel.z -= ((S.pos.z - zLim) * 25 + Math.max(S.vel.z, 0) * 5) * dt;
-      S.pos.addScaledVector(S.vel, dt);
-      // hard limits only as a last resort; the steering above keeps it well inside
-      S.pos.x = clamp(S.pos.x, -16, 16);
-      S.pos.y = clamp(S.pos.y, sandAt(S.pos.x, S.pos.z) + 1.1, -0.2);
-      S.pos.z = clamp(S.pos.z, -22, view.camBase.z - 2.4);
-      S.spin = damp(S.spin, 0, 2.5, dt);
-    }
+  /** Jaw target, how fast it gets there, and whether the eyes roll back. */
+  function snap(jaw: number, rate: number, eye: number): void {
+    S.jawT = jaw;
+    S.jawRate = rate;
+    S.eyeT = eye;
+  }
 
-    // tail beat follows the thrust it needs
-    let fT: number, aT: number;
-    if (S.mode === 'thrash') { fT = 2.0; aT = 1.0; }
-    else if (S.mode === 'breach') { fT = S.pos.y > 0 ? 1.6 : 2.6; aT = 1.05; }
-    else {
-      const push = Math.max(0, S.acc);
-      fT = Math.min(0.2 + 0.3 * S.speed + 0.22 * push, 3.2);
-      aT = clamp(0.4 + 0.05 * S.speed + 0.1 * push, 0.4, 1.05);
-      if (S.glide > 0 || S.acc < -0.3) { fT *= 0.55; aT *= 0.35; }
+  function enter(mode: SharkMode): void {
+    S.mode = mode;
+    S.t = 0;
+  }
+
+  function patrol(dt: number): Drive {
+    S.wpT += dt;
+    tq.subVectors(S.wp, S.pos);
+    if (tq.length() < 3.2 || (tq.dot(S.head) < 0 && Math.hypot(tq.x, tq.z) < 6) || S.wpT > 16) nextWaypoint();
+    dDes.subVectors(S.wp, S.pos);
+    const h = Math.hypot(dDes.x, dDes.z);
+    dDes.y = clamp(dDes.y, -0.3 * h, 0.3 * h);
+    // swim, then coast: great whites glide on a slight descent between bouts of tail beats
+    S.glideIn -= dt;
+    if (S.glideIn <= 0 && S.glide <= 0) { S.glide = rr(2.5, 4.5); S.glideIn = rr(9, 16); }
+    const gliding = S.glide > 0;
+    if (gliding) { S.glide -= dt; dDes.y -= 0.12 * h; }
+    S.jawT = 0.1 + 0.06 * Math.sin(S.t * 0.5);
+    S.wait -= dt;
+    const s = freeSeal();
+    if (s && S.wait <= 0) startStalk(s);
+    return gliding ? DRIVES.glide : DRIVES.patrol;
+  }
+
+  function stalk(): Drive {
+    const s = S.seal;
+    if (sealGone(s)) { toPatrol(); return DRIVES.patrol; }
+    S.target.set(clamp(s.pos.x + S.side * 3.4, -12, 12), SAND_Y + 3.4, s.pos.z - 3.2);
+    dDes.subVectors(S.target, S.pos);
+    S.jawT = 0.05;
+    if (S.pos.distanceTo(S.target) < 2.4 || S.t > 7) enter('strike');
+    return DRIVES.stalk;
+  }
+
+  function strike(): Drive {
+    const s = S.seal;
+    if (sealGone(s)) { toPatrol(); return DRIVES.patrol; }
+    S.target.copy(s.pos);
+    S.target.y -= 0.1;
+    dDes.subVectors(S.target, snoutW);
+    const d = snoutW.distanceTo(S.target);
+    snap(d < 3.6 ? 1 : 0.1, 8, d < 4.5 ? 1 : 0);
+    if (d < 7) s.panic = 1;
+    if (biteW.distanceTo(s.pos) < 1.1 || d < 0.7) grab(s);
+    else if (S.t > 5) toPatrol();
+    return DRIVES.strike;
+  }
+
+  function thrash(): Drive {
+    dDes.set(S.head.x, -0.08, S.head.z);
+    if (S.t > 1.8 && S.held) consume();
+    if (S.t > 2.8) toPatrol();
+    return DRIVES.thrash;
+  }
+
+  // Aims at a point on the camera's line of sight that slides in as it closes,
+  // so it swings onto the lens axis first and the last rush is head-on.
+  function chargeCamera(): Drive {
+    camera.getWorldDirection(camFwd);
+    const d = snoutW.distanceTo(camera.position);
+    S.target.copy(camera.position).addScaledVector(camFwd, clamp(d * 0.55, 1.6, 9));
+    S.target.y -= 0.35;
+    dDes.subVectors(S.target, snoutW);
+    const align = S.head.dot(tq.copy(dDes).normalize());
+    snap(d < 6.5 && align > 0.8 ? 1 : 0, 7, d < 7.5 ? 1 : 0);
+    if (d < 2.4 + 0.1 * S.speed) hitLens();
+    else if (S.t > 7) toPatrol();
+    chargeDrive.want = lerp(2.6, 7.5, smoothstep(0.55, 0.92, align));
+    return chargeDrive;
+  }
+
+  function hitLens(): void {
+    S.jawT = 0;
+    S.jawRate = 30;
+    fx.shake = 0.5;
+    fx.flash = 0.55;
+    effects.bubbleBurst(snoutW, 26, 0.4, 1);
+    school.eatNear(biteW, 1.2);
+    S.side = S.pos.x >= camera.position.x ? 1 : -1;
+    enter('veer');
+  }
+
+  function veer(): Drive {
+    S.target.set(camera.position.x + S.side * 8, camera.position.y - 2.5, camera.position.z - 7);
+    dDes.subVectors(S.target, S.pos);
+    const drive = S.t < 0.6 ? DRIVES.veerHard : DRIVES.veer;
+    if (S.t > 0.35) S.eyeT = 0;
+    if (S.t > 2) toPatrol();
+    return drive;
+  }
+
+  function lungeAt(): Drive {
+    dDes.subVectors(S.target, snoutW);
+    const d = snoutW.distanceTo(S.target);
+    snap(d < 2.6 ? 1 : 0, 9, d < 3 ? 1 : 0);
+    if (d < 0.8 || S.t > 2.6) {
+      S.jawT = 0;
+      S.jawRate = 26;
+      enter('recover');
     }
-    S.freq = damp(S.freq, fT, 2.2, dt);
-    S.A = damp(S.A, aT, 2, dt);
+    return DRIVES.lunge;
+  }
+
+  function recover(): Drive {
+    dDes.set(S.head.x, 0, S.head.z);
+    if (S.t > 1.2) toPatrol();
+    return DRIVES.recover;
+  }
+
+  const MODES: Record<SharkMode, (dt: number) => Drive> = {
+    patrol, stalk, strike, thrash, veer, recover,
+    breach: () => DRIVES.breach,
+    charge: chargeCamera,
+    lunge: lungeAt,
+  };
+
+  // ─── Movement ─────────────────────────────────────────────────────────
+  /** Ballistic flight once enough of the body is out of the water. */
+  function fly(dt: number): void {
+    if (S.pos.y > -1.4) S.vel.y -= 9.8 * dt;
+    else S.vel.multiplyScalar(Math.exp((S.vel.y < 0 ? -2.4 : -0.5) * dt));
+    S.pos.addScaledVector(S.vel, dt);
+    S.speed = S.vel.length();
+    S.acc = 0;
+    if (S.speed > 0.1) faceTowards(tV.copy(S.vel).divideScalar(S.speed), 6, dt);
+    levelUp(dt, 1.5);
+    if (S.pos.y > -0.5) S.spin = Math.min(S.spin + dt * 2.4, 1.6);
+    if (snoutW.y > 0 && !S.snoutAbove) { S.snoutAbove = true; effects.surfaceSplash(snoutW.x, snoutW.z, 1.1); }
+    const above = S.pos.y > 0;
+    if (S.above && !above && S.vel.y < 0) { effects.surfaceSplash(S.pos.x, S.pos.z, 1.7); fx.shake = Math.max(fx.shake, 0.14); }
+    S.above = above;
+    const backUnder = S.vel.y < 0 && S.pos.y < -2, neverSurfaced = S.t > 1.2 && S.pos.y < -1.4 && !S.snoutAbove;
+    if (backUnder || neverSurfaced || S.t > 6) enter('thrash');
+  }
+
+  function swim(drive: Drive, dt: number): void {
+    dDes.normalize().add(avoidance(avoidV, drive.allowSurface, drive.allowNear));
+    steer(dDes, drive, dt);
+    levelUp(dt, 1.2);
+    const aT = clamp((drive.want - S.speed) * 1.8, -drive.decel, drive.accel);
+    S.acc = damp(S.acc, aT, 5, dt);
+    S.speed = Math.max(0.2, S.speed + S.acc * dt);
+    const surge = 1 + 0.03 * S.A * Math.sin(2 * S.phase); // each tail stroke gives a small push
+    S.vel.lerp(tV.copy(S.head).multiplyScalar(S.speed * surge), 1 - Math.exp(-drive.velK * dt));
+    const zLim = view.camBase.z - 3.3; // soft stop in front of the lens instead of a hard wall
+    if (S.pos.z > zLim) S.vel.z -= ((S.pos.z - zLim) * 25 + Math.max(S.vel.z, 0) * 5) * dt;
+    S.pos.addScaledVector(S.vel, dt);
+    // hard limits only as a last resort; the steering above keeps it well inside
+    S.pos.x = clamp(S.pos.x, -16, 16);
+    S.pos.y = clamp(S.pos.y, sandAt(S.pos.x, S.pos.z) + 1.1, -0.2);
+    S.pos.z = clamp(S.pos.z, -22, view.camBase.z - 2.4);
+    S.spin = damp(S.spin, 0, 2.5, dt);
+  }
+
+  /** Tail-beat rate and size the current thrust calls for. */
+  function tailTarget(): { freq: number; amp: number } {
+    if (S.mode === 'thrash') return { freq: 2.0, amp: 1.0 };
+    if (S.mode === 'breach') return { freq: S.pos.y > 0 ? 1.6 : 2.6, amp: 1.05 };
+    const push = Math.max(0, S.acc), coasting = S.glide > 0 || S.acc < -0.3;
+    const freq = Math.min(0.2 + 0.3 * S.speed + 0.22 * push, 3.2), amp = clamp(0.4 + 0.05 * S.speed + 0.1 * push, 0.4, 1.05);
+    return coasting ? { freq: freq * 0.55, amp: amp * 0.35 } : { freq, amp };
+  }
+
+  function beatTail(dt: number): void {
+    const { freq, amp } = tailTarget();
+    S.freq = damp(S.freq, freq, 2.2, dt);
+    S.A = damp(S.A, amp, 2, dt);
     S.phase += TAU * S.freq * dt;
+  }
 
-    // body curve, banking and pectoral fins come from how it is turning
-    const right = tR.crossVectors(S.up, S.head).normalize();
+  /** Body curve, banking and pectoral fins, all driven by how it is turning. */
+  function flex(right: THREE.Vector3, agitated: boolean, dt: number): void {
     const yawRate = S.angVel.dot(S.up), pitchUp = -S.angVel.dot(right);
     S.curv = damp(S.curv, S.mode === 'breach' ? 0 : clamp((0.75 * yawRate) / Math.max(S.speed, 1.2), -0.17, 0.17), 4, dt);
     S.roll = damp(S.roll, clamp(-Math.atan((S.speed * yawRate) / 7), -0.55, 0.55), 2.5, dt);
     S.pecAoA = damp(S.pecAoA, clamp(pitchUp * 0.9 + S.head.y * 0.25, -0.35, 0.35), 3, dt);
     S.pecLift = damp(S.pecLift, agitated ? -0.32 : S.glide > 0 ? 0.12 : 0.05, 3, dt);
+  }
 
-    // head-shaking with the seal clamped in its jaws, in time with the body wave
+  /** Head-shaking with the seal clamped in its jaws, in time with the body wave. */
+  function shakeHead(dt: number): void {
     if (S.mode === 'thrash') {
       S.shake = smoothstep(0, 0.25, S.t) * (1 - smoothstep(2.0, 2.7, S.t));
       S.bleedAcc += dt * 120 * S.shake;
     } else S.shake = damp(S.shake, 0, 5, dt);
     S.extraYaw = 0.45 * S.shake * Math.sin(S.phase + 1.2);
-    const thrashRoll = 0.28 * S.shake * Math.sin(S.phase + 2.4);
     while (S.bleedAcc >= 1) { S.bleedAcc -= 1; effects.bleed(biteW, 1, 0.95); }
+  }
 
+  function workJaw(dt: number): void {
     if (S.jaw > 0.3 && S.mode !== 'thrash' && S.mode !== 'breach') {
       const n = school.eatNear(biteW, 0.7);
       if (n) effects.bleed(biteW, 12 * n, 0.5);
     }
-    S.jaw += (S.jawT - S.jaw) * (1 - Math.exp(-S.jawRate * dt));
+    S.jaw = damp(S.jaw, S.jawT, S.jawRate, dt);
     if (S.jaw > 0.6) S.armed = true;
     if (S.armed && S.jaw < 0.25) { S.armed = false; effects.bubbleBurst(biteW, 10, 0.25, 0.6); }
     S.eye = damp(S.eye, S.eyeT, 10, dt);
+  }
 
-    // orientation from the heading/up frame, plus small local yaw and roll
+  /** Places the model from the heading/up frame, plus small local yaw and roll. */
+  function placeModel(right: THREE.Vector3, t: number): void {
     S.up.crossVectors(S.head, right).normalize();
     mB.makeBasis(right, S.up, S.head);
     qB.setFromRotationMatrix(mB);
     const recoil = -0.035 * S.A * Math.sin(S.phase + 0.6); // head yaws slightly against each tail stroke
+    const thrashRoll = 0.28 * S.shake * Math.sin(S.phase + 2.4);
     eL.set(0, S.extraYaw + recoil, S.roll + thrashRoll + S.spin * S.side, 'YZX');
     qL.setFromEuler(eL);
     const root = model.root;
     root.quaternion.copy(qB).multiply(qL);
     root.position.copy(S.pos);
-    model.pose(S.jaw, S.A, S.phase, S.curv, S.eye, S.pecAoA, S.pecLift);
+    model.pose(S);
     root.updateMatrixWorld(true);
     root.localToWorld(biteW.copy(model.bitePt));
     root.localToWorld(snoutW.copy(model.snoutPt));
@@ -475,17 +542,37 @@ export function createShark(deps: SharkDeps) {
       g.position.copy(model.bitePt);
       g.rotation.set(0, Math.PI / 2 + Math.sin(t * 13) * 0.15, Math.sin(t * 9) * 0.2);
     }
+  }
 
-    // bioluminescent wake at night
-    if (theme.state.m > 0.05 && S.speed > 1.8) {
-      S.sparkAcc += dt * S.speed * 9;
-      while (S.sparkAcc >= 1) {
-        S.sparkAcc -= 1;
-        sparks.spawn(tailW.x + rr(-0.3, 0.3), tailW.y + rr(-0.3, 0.3), tailW.z + rr(-0.3, 0.3), rr(-0.3, 0.3), rr(-0.2, 0.2), rr(-0.3, 0.3),
-          rr(1.2, 2.4), rr(0.05, 0.1), rr(0.01, 0.03), 1, 1.5, 0);
-      }
+  /** Bioluminescent wake at night. */
+  function shedSparks(dt: number): void {
+    if (theme.state.m <= 0.05 || S.speed <= 1.8) return;
+    S.sparkAcc += dt * S.speed * 9;
+    while (S.sparkAcc >= 1) {
+      S.sparkAcc -= 1;
+      sparks.spawn({
+        x: tailW.x + rr(-0.3, 0.3), y: tailW.y + rr(-0.3, 0.3), z: tailW.z + rr(-0.3, 0.3),
+        vx: rr(-0.3, 0.3), vy: rr(-0.2, 0.2), vz: rr(-0.3, 0.3),
+        life: rr(1.2, 2.4), s0: rr(0.05, 0.1), s1: rr(0.01, 0.03), a: 1, drag: 1.5, rise: 0,
+      });
     }
-    sand.uShadow.value.set(S.pos.x, S.pos.z, theme.mixN('shadow', theme.state.m) * clamp(1 - (S.pos.y - SAND_Y) / 14, 0, 1), 2.4);
+  }
+
+  // ─── Per-frame update ─────────────────────────────────────────────────
+  function update(dt: number, t: number): void {
+    S.t += dt;
+    dDes.set(0, 0, 0);
+    const drive = MODES[S.mode](dt);
+    if (S.mode === 'breach') fly(dt);
+    else swim(drive, dt);
+    beatTail(dt);
+    const right = tR.crossVectors(S.up, S.head).normalize();
+    flex(right, drive.agitated, dt);
+    shakeHead(dt);
+    workJaw(dt);
+    placeModel(right, t);
+    shedSparks(dt);
+    sand.uShadow.value.set(S.pos.x, S.pos.z, (key.castShadow ? 0 : 1) * theme.mixN('shadow', theme.state.m) * clamp(1 - (S.pos.y - SAND_Y) / 14, 0, 1), 2.4);
   }
 
   return { state: S, update, charge, lunge };

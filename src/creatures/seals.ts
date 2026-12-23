@@ -1,9 +1,11 @@
 import * as THREE from 'three';
-import { TAU, dampAngle, smoothstep } from '../util/math';
+import { finGeometry, loft } from '../util/geometry';
+import { TAU, dampAngle } from '../util/math';
 import { rand, rr } from '../util/random';
 import type { View } from '../view';
 import type { Bubbles } from '../world/bubbles';
 import type { Surface } from '../world/surface';
+import { type WaterSurface, underwater } from '../world/water';
 
 export interface Seal {
   g: THREE.Group;
@@ -20,20 +22,54 @@ export interface Seal {
   panic: number;
 }
 
+// Rings from the tail to the nose: z, half-width, half-height, centre height.
+const RINGS: ReadonlyArray<readonly [number, number, number, number]> = [
+  [-0.82, 0, 0, 0], [-0.8, 0.035, 0.03, 0], [-0.62, 0.095, 0.08, 0], [-0.36, 0.165, 0.145, 0], [-0.05, 0.22, 0.195, -0.005], [0.25, 0.22, 0.19, -0.01],
+  [0.46, 0.175, 0.16, 0.005], [0.62, 0.13, 0.13, 0.03], [0.74, 0.13, 0.128, 0.05], [0.85, 0.125, 0.118, 0.055], [0.94, 0.09, 0.08, 0.035],
+  [1.0, 0.07, 0.058, 0.02], [1.05, 0.045, 0.036, 0.012], [1.07, 0, 0, 0.01],
+];
+const spline = (points: THREE.Vector3[]) => new THREE.CatmullRomCurve3(points, false, 'catmullrom', 0.5);
+
 function sealBodyGeometry(): THREE.BufferGeometry {
-  const g = new THREE.SphereGeometry(1, 24, 14), p = g.attributes.position as THREE.BufferAttribute;
-  const col = new Float32Array(p.count * 3), c = new THREE.Color();
-  const back = new THREE.Color('#3a312b'), belly = new THREE.Color('#7a6a5a');
-  for (let i = 0; i < p.count; i++) {
-    const x = p.getX(i), y = p.getY(i), z = p.getZ(i), taper = z > 0 ? 1 - 0.3 * z * z : 1 + 0.6 * z;
-    p.setXYZ(i, x * 0.22 * taper, y * 0.19 * taper, z * 0.78);
-    c.copy(belly).lerp(back, smoothstep(-0.3, 0.4, y));
-    col.set([c.r, c.g, c.b], i * 3);
-  }
-  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
-  g.computeVertexNormals();
-  return g;
+  const spine = spline(RINGS.map(([z, , , y]) => new THREE.Vector3(0, y, z)));
+  const girth = spline(RINGS.map(([, w, h]) => new THREE.Vector3(w, h, 0)));
+  const at = new THREE.Vector3(), size = new THREE.Vector3();
+  return loft(52, 22, (out, u, a) => {
+    spine.getPoint(u, at);
+    girth.getPoint(u, size);
+    out.set(Math.max(size.x, 0) * Math.cos(a), at.y + Math.max(size.y, 0) * Math.sin(a), at.z);
+  });
 }
+
+/** A paddle-shaped flipper pointing out along x. */
+function flipperGeometry(length: number, width: number, sweep: number): THREE.BufferGeometry {
+  const line = (x: number, tipX: number) => {
+    const c = new THREE.CubicBezierCurve(new THREE.Vector2(x, 0), new THREE.Vector2(x * 1.3, length * 0.4), new THREE.Vector2(x + sweep * 0.6, length * 0.85), new THREE.Vector2(tipX, length));
+    return (u: number) => c.getPoint(u);
+  };
+  return finGeometry({
+    lead: line(width / 2, sweep + width * 0.12), trail: line(-width / 2, sweep - width * 0.12),
+    thickness: (u) => 0.026 * (1 - 0.7 * u), rings: 12, around: 10,
+  }).applyMatrix4(new THREE.Matrix4().makeBasis(new THREE.Vector3(0, 0, 1), new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0)));
+}
+
+// Dark back, pale belly and a harbour seal's rings and spots.
+const FUR: WaterSurface = {
+  vertexHead: 'varying vec3 vFur;\nvarying vec3 vFurN;',
+  deform: 'vFur = position;\nvFurN = normal;',
+  fragmentHead: 'varying vec3 vFur;\nvarying vec3 vFurN;',
+  surface: /* glsl */ `
+    vec3 fn = normalize(vFurN);
+    float broad = noise3Way(vFur * 0.45, fn).r, spot = noise3Way(vFur * 4.2, fn).r * 0.6 + noise3Way(vFur.zxy * 2.7 + 0.4, fn.zxy).r * 0.4; // two sizes, so no repeat shows
+    float hair = texture2D(uNoise, vec2(vFur.z * 1.5, vFur.y * 7.0)).a;
+    vec3 col = mix(vec3(0.62, 0.56, 0.48), vec3(0.27, 0.25, 0.23), smoothstep(-0.1, 0.12, vFur.y + (broad - 0.5) * 0.12));
+    col = mix(col, vec3(0.1, 0.09, 0.085), smoothstep(0.54, 0.61, spot) * 0.7);
+    col = mix(col, vec3(0.68, 0.64, 0.56), smoothstep(0.035, 0.0, abs(spot - 0.52)) * 0.3);
+    col = mix(col, vec3(0.05), smoothstep(1.045, 1.06, vFur.z));
+    diffuseColor.rgb *= col * (0.85 + 0.3 * hair);
+    wN = bump(wN, vWorld, hair * 0.001);`,
+  gloss: 0.22,
+};
 
 export type Seals = ReturnType<typeof createSeals>;
 
@@ -41,48 +77,41 @@ export type Seals = ReturnType<typeof createSeals>;
 export function createSeals(scene: THREE.Scene, view: View, bubbles: Bubbles, surface: Surface) {
   const list: Seal[] = [];
   const bodyGeo = sealBodyGeometry();
-  const skin = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.65 });
-  const headMat = new THREE.MeshStandardMaterial({ color: '#463c35', roughness: 0.6 });
-  const flipMat = new THREE.MeshStandardMaterial({ color: '#2f2823', roughness: 0.7 });
-  const eyeMat = new THREE.MeshStandardMaterial({ color: '#050505', roughness: 0.1 });
-  const sphere = new THREE.SphereGeometry(1, 14, 10);
+  const skin = underwater(new THREE.MeshStandardMaterial({ roughness: 0.5 }), FUR);
+  const flipMat = underwater(new THREE.MeshStandardMaterial({ color: '#3a322c', roughness: 0.6 }), { gloss: 0.2 });
+  const eyeMat = underwater(new THREE.MeshStandardMaterial({ color: '#050505', roughness: 0.05 }), { gloss: 0.8 });
+  const foreGeo = flipperGeometry(0.4, 0.15, -0.12), hindGeo = flipperGeometry(0.36, 0.12, 0);
+  const eyeGeo = new THREE.SphereGeometry(0.021, 14, 10);
   const tmp = new THREE.Vector3();
+
+  // Never drawn: these let the renderer compile the seal's shaders at start-up, so the first seal causes no hitch.
+  for (const material of [skin, flipMat, eyeMat]) {
+    const swatch = new THREE.Mesh(eyeGeo, material);
+    swatch.visible = false;
+    scene.add(swatch);
+  }
 
   function make(x: number, z: number): Seal {
     const g = new THREE.Group();
     g.rotation.order = 'YXZ';
     g.add(new THREE.Mesh(bodyGeo, skin));
-    const head = new THREE.Mesh(sphere, headMat);
-    head.scale.set(0.15, 0.14, 0.17);
-    head.position.set(0, 0.04, 0.8);
-    const snout = new THREE.Mesh(sphere, headMat);
-    snout.scale.set(0.075, 0.065, 0.1);
-    snout.position.set(0, 0, 0.95);
-    g.add(head, snout);
-    for (const sx of [-1, 1]) {
-      const e = new THREE.Mesh(sphere, eyeMat);
-      e.scale.setScalar(0.022);
-      e.position.set(sx * 0.085, 0.08, 0.9);
-      g.add(e);
+    for (const side of [-1, 1]) {
+      const eye = new THREE.Mesh(eyeGeo, eyeMat);
+      eye.position.set(side * 0.085, 0.092, 0.905);
+      g.add(eye);
     }
-    const fore = [-1, 1].map((sx) => {
-      const p = new THREE.Group(), m = new THREE.Mesh(sphere, flipMat);
-      p.position.set(sx * 0.17, -0.08, 0.36);
-      m.scale.set(0.2, 0.022, 0.075);
-      m.position.x = sx * 0.17;
-      p.add(m);
-      g.add(p);
-      return p;
-    });
-    const hind = [-1, 1].map((sx) => {
-      const p = new THREE.Group(), m = new THREE.Mesh(sphere, flipMat);
-      p.position.set(sx * 0.06, 0, -0.76);
-      m.scale.set(0.06, 0.018, 0.2);
-      m.position.z = -0.17;
-      p.add(m);
-      g.add(p);
-      return p;
-    });
+    /** Hangs a flipper on a pivot so it can paddle. */
+    const flipper = (geo: THREE.BufferGeometry, side: number, x: number, y: number, z: number, turn: number) => {
+      const pivot = new THREE.Group(), blade = new THREE.Mesh(geo, flipMat);
+      pivot.position.set(side * x, y, z);
+      blade.rotation.y = turn;
+      pivot.add(blade);
+      g.add(pivot);
+      return pivot;
+    };
+    const fore = [-1, 1].map((side) => flipper(foreGeo, side, 0.15, -0.08, 0.36, side < 0 ? Math.PI : 0));
+    const hind = [-1, 1].map((side) => flipper(hindGeo, side, 0.03, 0, -0.76, Math.PI / 2 - side * 0.25));
+    g.traverse((o) => { o.castShadow = o.receiveShadow = true; });
     scene.add(g);
     const heading = rand() * TAU;
     const s: Seal = { g, fore, hind, pos: new THREE.Vector3(x, -0.14, z), heading, turn: 0, turnT: 0, ph: rand() * TAU, held: false, panic: 0 };

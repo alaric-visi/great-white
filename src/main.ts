@@ -10,6 +10,7 @@ import { createSchool } from './creatures/school';
 import { createSeals } from './creatures/seals';
 import { setupInput } from './input';
 import { setupLayout } from './layout';
+import { LEVELS, createGovernor, startingLevel } from './quality';
 import { createShark } from './shark/controller';
 import { createSharkModel } from './shark/model';
 import { createTheme } from './theme';
@@ -17,15 +18,18 @@ import { clamp, damp, lerp, smoothstep } from './util/math';
 import { MOTION, REDUCED } from './util/motion';
 import { rr } from './util/random';
 import type { Feedback, SharkPoints, View } from './view';
+import { createBackdrop } from './world/backdrop';
 import { createBubbles, createVents } from './world/bubbles';
 import { createEffects } from './world/effects';
 import { createKelp } from './world/kelp';
 import { ParticlePool } from './world/particles';
 import { createRays } from './world/rays';
+import { createReef } from './world/reef';
 import { createRocks } from './world/rocks';
 import { createSand } from './world/sand';
 import { createSnow } from './world/snow';
 import { createSurface } from './world/surface';
+import { KEY_DIR, water } from './world/water';
 
 function byId<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -51,15 +55,38 @@ function fail(msg: string): void {
 
 function createRenderer(): THREE.WebGLRenderer | null {
   try {
-    return new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+    return new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
   } catch {
     return null;
   }
 }
 
+/** Sunlight, casting shadows over the whole hunting ground. */
+function createKeyLight(): THREE.DirectionalLight {
+  const key = new THREE.DirectionalLight();
+  key.target.position.set(0, -8, -9);
+  key.position.copy(key.target.position).addScaledVector(KEY_DIR, 30);
+  const { camera } = key.shadow, reach = 20;
+  camera.left = camera.bottom = -reach;
+  camera.right = camera.top = reach;
+  camera.near = 5;
+  camera.far = 50;
+  key.shadow.radius = 2.5; // water softens shadows
+  key.shadow.bias = -0.0006;
+  key.shadow.normalBias = 0.05;
+  key.shadow.intensity = 0.85;
+  return key;
+}
+
+function setShadowSize(key: THREE.DirectionalLight, size: number): void {
+  key.castShadow = size > 0;
+  if (key.shadow.mapSize.x === size) return;
+  key.shadow.map?.dispose();
+  key.shadow.map = null;
+  if (size) key.shadow.mapSize.set(size, size);
+}
+
 function start(renderer: THREE.WebGLRenderer): void {
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-  renderer.setClearColor(0x000000, 0);
   renderer.outputColorSpace = THREE.LinearSRGBColorSpace; // see setup.ts
   const canvas = renderer.domElement;
   canvas.setAttribute('role', 'img');
@@ -68,8 +95,6 @@ function start(renderer: THREE.WebGLRenderer): void {
 
   // ─── Scene, camera, lights ────────────────────────────────────────────
   const scene = new THREE.Scene();
-  const fog = new THREE.Fog(0x1f6a8c, 5, 42);
-  scene.fog = fog;
   const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 200);
   const view: View = {
     camBase: new THREE.Vector3(0, -4.2, 11),
@@ -79,25 +104,29 @@ function start(renderer: THREE.WebGLRenderer): void {
     sealZoneX: 5,
   };
 
-  const hemi = new THREE.HemisphereLight(0xc8f5ff, 0xe6cc98, 0.72);
-  const key = new THREE.DirectionalLight(0xfff0cf, 0.85);
-  key.position.set(-2.5, 10, 2);
-  const rim = new THREE.DirectionalLight(0xa9f2ff, 0.5);
+  const hemi = new THREE.HemisphereLight();
+  const key = createKeyLight();
+  const rim = new THREE.DirectionalLight();
   rim.position.set(5, 2.5, -6);
-  scene.add(hemi, key, rim);
+  scene.add(hemi, key, key.target, rim);
+  renderer.shadowMap.type = THREE.PCFShadowMap;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.autoUpdate = false; // refreshed every other frame, in the frame loop
 
-  // ─── World (built in a fixed order: the seeded layout depends on it) ──
-  const sand = createSand(scene);
+  // ─── World ────────────────────────────────────────────────────────────
+  createBackdrop(scene);
   const rocks = createRocks(scene);
-  const kelp = createKelp(scene);
+  const sand = createSand(scene, rocks);
+  createKelp(scene);
+  createReef(scene, rocks);
   const rays = createRays(scene);
   const snow = createSnow(scene);
   const bubbles = createBubbles(scene);
   const vents = createVents(bubbles);
   const surface = createSurface(scene);
-  const blood = new ParticlePool(scene, 900, '#8e0f17', 0.6, false, 3);
-  const foam = new ParticlePool(scene, 320, '#ffffff', 0.9, false, 6);
-  const sparks = new ParticlePool(scene, 400, '#7ef9ff', 0, true, 4);
+  const blood = new ParticlePool(scene, { count: 900, renderOrder: 3, wisps: 1 });
+  const foam = new ParticlePool(scene, { count: 320, renderOrder: 6, wisps: 0.6 });
+  const sparks = new ParticlePool(scene, { count: 400, renderOrder: 4, additive: true });
   const pools = [blood, foam, sparks];
   const effects = createEffects({ surface, bubbles, foam, blood });
 
@@ -107,17 +136,25 @@ function start(renderer: THREE.WebGLRenderer): void {
   const seals = createSeals(scene, view, bubbles, surface);
   const model = createSharkModel(scene);
 
-  const theme = createTheme({ hemi, key, rim, fog, sand: sand.uniforms, rays, snow, bubbles, surface, blood, foam, sparks });
+  const theme = createTheme({ hemi, key, rim, sand: sand.uniforms, rays, snow, bubbles, surface, blood, foam, sparks });
 
-  setupLayout({
-    stage, renderer, camera, view, fog, sand: sand.uniforms, surface,
-    pointScales: [bubbles.uniforms.uScale, snow.uniforms.uScale, ...pools.map((p) => p.uniforms.uScale)],
-  });
+  // ─── Quality ──────────────────────────────────────────────────────────
+  const memoryGB = (navigator as { deviceMemory?: number }).deviceMemory ?? 8;
+  const { level, pinned } = startingLevel(location.search, navigator.hardwareConcurrency || 4, memoryGB);
+  const governor = createGovernor(level, pinned, applyQuality);
+  const layout = setupLayout({ stage, renderer, camera, view, surface, pixelBudget: () => LEVELS[governor.level].pixels });
+  function applyQuality(to: number): void {
+    const { shadow, shafts } = LEVELS[to];
+    setShadowSize(key, shadow);
+    rays.setSheets(shafts);
+    layout();
+  }
+  applyQuality(level);
 
   const say = (msg: string) => { liveEl.textContent = msg; };
   const feedback: Feedback = { slow: 0, shake: 0, flash: 0 };
   const shark = createShark({
-    scene, camera, view, model, points, seals, school, effects, sparks, sand: sand.uniforms, theme, rocks, feedback, say,
+    scene, camera, view, model, points, seals, school, effects, sparks, sand: sand.uniforms, key, theme, rocks, feedback, say,
   });
 
   function addSeal(x: number, z: number): void {
@@ -139,7 +176,7 @@ function start(renderer: THREE.WebGLRenderer): void {
     time += real;
     simT += dt;
     theme.state.m = damp(theme.state.m, theme.state.target, 4, real);
-    theme.apply(simT);
+    theme.apply();
 
     // camera: gentle parallax toward the pointer, plus shake on impacts
     const par = REDUCED ? 0 : 1;
@@ -161,25 +198,26 @@ function start(renderer: THREE.WebGLRenderer): void {
     shark.update(dt, simT);
     seals.update(dt, simT);
     school.update(dt, simT);
-    kelp.update(simT);
-    snow.update(dt, simT);
     vents.update(dt);
     bubbles.update(dt);
     for (const p of pools) p.update(dt);
-    surface.update(dt, simT);
-    sand.uniforms.uTime.value = simT * MOTION;
+    surface.update(dt);
+    water.uTime.value = simT * MOTION;
   }
 
   theme.read();
-  theme.apply(0);
-  let last = -1;
+  theme.apply();
+  renderer.compile(scene, camera); // includes things not on screen yet, which would otherwise stutter when they first appear
+  let last = -1, frames = 0;
   renderer.setAnimationLoop((now: number) => {
+    if (last >= 0) governor.frame(now - last);
     const real = last < 0 ? 0 : Math.min((now - last) / 1000, 1 / 20);
     last = now;
     if (feedback.slow > 0) feedback.slow -= real;
     // slow motion eases out over the last moments of the bite
     const ts = lerp(1, 0.28, smoothstep(0, 0.45, feedback.slow));
     update(real * ts, real);
+    renderer.shadowMap.needsUpdate = frames++ % 2 === 0;
     renderer.render(scene, camera);
   });
 }

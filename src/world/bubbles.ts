@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import { TAU, smoothstep } from '../util/math';
 import { rand, rr } from '../util/random';
+import { createSprites } from './sprites';
 import { sandAt } from './terrain';
+import { WATER_GLSL, water } from './water';
 
 const MAX = 700;
 const SURFACE_Y = -0.06;
@@ -18,45 +20,24 @@ interface Bubble {
 
 export type Bubbles = ReturnType<typeof createBubbles>;
 
-/** All bubbles in one Points cloud, each one drawn procedurally in the shader. */
+/** All bubbles in one cloud of sprites. */
 export function createBubbles(scene: THREE.Scene) {
-  const geo = new THREE.BufferGeometry();
-  const pos = new Float32Array(MAX * 3), size = new Float32Array(MAX), alpha = new Float32Array(MAX);
-  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  geo.setAttribute('aSize', new THREE.BufferAttribute(size, 1));
-  geo.setAttribute('aAlpha', new THREE.BufferAttribute(alpha, 1));
-  const uniforms = { uScale: { value: 300 }, uColor: { value: new THREE.Color('#ffffff') } };
-  const material = new THREE.ShaderMaterial({
+  const uniforms = { ...water, uColor: { value: new THREE.Color('#ffffff') } };
+  const { pos, size, alpha, flush, hide } = createSprites(scene, {
+    count: MAX,
     uniforms,
-    vertexShader: /* glsl */ `
-      attribute float aSize;
-      attribute float aAlpha;
-      uniform float uScale;
-      varying float vA;
-      void main() {
-        vec4 mv = modelViewMatrix * vec4(position, 1.0);
-        gl_Position = projectionMatrix * mv;
-        gl_PointSize = aSize * uScale / max(-mv.z, 0.1);
-        vA = aAlpha;
-      }`,
-    fragmentShader: /* glsl */ `
-      uniform vec3 uColor;
-      varying float vA;
-      void main() {
-        vec2 uv = gl_PointCoord * 2.0 - 1.0;
-        float r = length(uv);
-        if (r > 1.0 || vA <= 0.0) discard;
-        float rim = smoothstep(0.62, 0.92, r) * (1.0 - smoothstep(0.92, 1.0, r));
-        float hl = 1.0 - smoothstep(0.0, 0.3, length(uv - vec2(-0.34, -0.36)));
-        float a = clamp(rim * 0.85 + hl * 0.95 + 0.12 * (1.0 - r), 0.0, 1.0);
-        gl_FragColor = vec4(uColor, a * vA);
-      }`,
-    transparent: true,
-    depthWrite: false,
+    fragmentHead: `uniform vec3 uColor;\n${WATER_GLSL}`,
+    // a glassy ball: it mirrors the water above and below, brightest around its rim
+    shade: /* glsl */ `
+      float r = sqrt(r2);
+      vec3 n = vec3(uv.x, -uv.y, sqrt(1.0 - r2));
+      float rim = smoothstep(0.55, 0.93, r) * (1.0 - smoothstep(0.93, 1.0, r));
+      float glint = 1.0 - smoothstep(0.0, 0.28, length(uv - vec2(-0.34, -0.38)));
+      float bounce = (1.0 - smoothstep(0.0, 0.4, length(uv - vec2(0.3, 0.45)))) * 0.35;
+      vec3 around = waterColor(normalize(vec3(n.x, n.y * 1.4, -0.4)));
+      vec3 col = mix(around * 1.5, uColor, clamp(rim * (0.45 + 0.55 * max(n.y, 0.0)) + glint + bounce, 0.0, 1.0));
+      return vec4(col, clamp(rim * 0.85 + glint + bounce + 0.16, 0.0, 1.0));`,
   });
-  const points = new THREE.Points(geo, material);
-  points.frustumCulled = false;
-  scene.add(points);
 
   const bubbles: Bubble[] = Array.from({ length: MAX }, () => ({
     on: false, p: new THREE.Vector3(), v: new THREE.Vector3(), s: 0, age: 0, life: 0, ph: 0,
@@ -80,10 +61,10 @@ export function createBubbles(scene: THREE.Scene) {
   }
 
   function update(dt: number): void {
-    const top = SURFACE_Y;
+    let alive = 0;
     for (let i = 0; i < MAX; i++) {
       const b = bubbles[i];
-      if (!b.on) { alpha[i] = 0; size[i] = 0; continue; }
+      if (!b.on) { hide(i); continue; }
       b.age += dt;
       b.v.y = Math.min(b.v.y + 1.1 * dt, 0.75 + b.s * 3);
       b.v.x *= Math.exp(-1.5 * dt);
@@ -91,16 +72,15 @@ export function createBubbles(scene: THREE.Scene) {
       b.p.x += (b.v.x + Math.sin(b.age * 7 + b.ph) * 0.12) * dt;
       b.p.y += b.v.y * dt;
       b.p.z += (b.v.z + Math.cos(b.age * 6 + b.ph) * 0.08) * dt;
-      if (b.age > b.life || b.p.y > top) { b.on = false; alpha[i] = 0; size[i] = 0; continue; }
+      if (b.age > b.life || b.p.y > SURFACE_Y) { b.on = false; hide(i); continue; }
+      alive++;
       pos[i * 3] = b.p.x;
       pos[i * 3 + 1] = b.p.y;
       pos[i * 3 + 2] = b.p.z;
       size[i] = b.s * (1 + 0.15 * Math.min(b.age, 3) / 3) * (1 + 0.06 * Math.sin(b.age * 12 + b.ph));
-      alpha[i] = smoothstep(0, 0.15, b.age) * (1 - smoothstep(top - 0.5, top, b.p.y)) * (1 - smoothstep(b.life - 1, b.life, b.age));
+      alpha[i] = smoothstep(0, 0.15, b.age) * (1 - smoothstep(SURFACE_Y - 0.5, SURFACE_Y, b.p.y)) * (1 - smoothstep(b.life - 1, b.life, b.age));
     }
-    geo.attributes.position.needsUpdate = true;
-    geo.attributes.aSize.needsUpdate = true;
-    geo.attributes.aAlpha.needsUpdate = true;
+    flush(alive);
   }
 
   return { uniforms, spawn, update };

@@ -1,6 +1,12 @@
-// Seeded Park–Miller generator so the scene lays out the same way every visit.
-// Note: the layout depends on the order of calls, so the scene is built in a fixed order in main.ts.
-let seed = 4021;
+// Seeded Park–Miller generators, so the scene looks the same on every visit.
+export function createRandom(seed: number) {
+  const rand = (): number => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const rr = (a: number, b: number): number => a + (b - a) * rand();
+  return { rand, rr };
+}
 
-export const rand = (): number => (seed = (seed * 16807) % 2147483647) / 2147483647;
-export const rr = (a: number, b: number): number => a + (b - a) * rand();
+/** For behaviour: the hunt, the school, bubbles and splashes. */
+export const { rand, rr } = createRandom(4021);
+
+/** For scenery. Kept apart so that adding a pebble never changes how the shark swims. */
+export const scenery = createRandom(9173);

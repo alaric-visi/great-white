@@ -1,10 +1,15 @@
 import * as THREE from 'three';
-import { clamp, smoothstep } from '../util/math';
-import { rand, rr } from '../util/random';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { loft } from '../util/geometry';
+import { clamp } from '../util/math';
+import { rr, scenery } from '../util/random';
 import type { SharkPoints, View } from '../view';
 import { SAND_Y } from '../world/terrain';
+import { type WaterSurface, shadowMaterial, underwater } from '../world/water';
 
-const COUNT = 90;
+const COUNT = 190;
+/** Fish closer than this push apart. */
+const CROWDED2 = 0.12;
 
 interface Fish {
   p: THREE.Vector3;
@@ -14,57 +19,68 @@ interface Fish {
   back: number;
 }
 
+/** Outline of a sardine: half-height, half-width and centre height a fraction u from nose to tail. */
+const profile = (u: number): [number, number, number] => {
+  const body = Math.pow(Math.sin(Math.PI * Math.pow(u, 0.62)), 0.8) * (1 - 0.25 * u) + 0.12 * u * (1 - Math.pow(u, 8));
+  return [0.05 * body, 0.027 * body, -0.004 * Math.sin(Math.PI * u)];
+};
+
 function fishGeometry(): THREE.BufferGeometry {
-  const body = new THREE.SphereGeometry(1, 10, 7).toNonIndexed();
-  body.scale(0.035, 0.055, 0.17);
-  const bp = body.attributes.position.array as Float32Array, bn = body.attributes.normal.array as Float32Array;
-  const pos = new Float32Array(bp.length + 9), nor = new Float32Array(bp.length + 9);
-  pos.set(bp);
-  nor.set(bn);
-  // a single triangle for the tail fin
-  pos.set([0, 0, -0.14, 0, 0.065, -0.26, 0, -0.065, -0.26], bp.length);
-  for (let i = 0; i < 3; i++) nor.set([1, 0, 0], bp.length + i * 3);
-  const col = new Float32Array(pos.length), c = new THREE.Color();
-  const top = new THREE.Color('#2c5a74'), bot = new THREE.Color('#e8f1f4');
-  for (let i = 0; i < pos.length / 3; i++) {
-    c.copy(bot).lerp(top, smoothstep(-0.01, 0.035, pos[i * 3 + 1]));
-    col.set([c.r, c.g, c.b], i * 3);
-  }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
-  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
-  const ph = new Float32Array(COUNT);
-  for (let i = 0; i < COUNT; i++) ph[i] = rand();
-  g.setAttribute('aPhase', new THREE.InstancedBufferAttribute(ph, 1));
+  const body = loft(11, 7, (out, u, a) => {
+    const [h, w, cy] = profile(u);
+    out.set(w * Math.cos(a), cy + h * Math.sin(a), 0.17 - 0.33 * u);
+  });
+  // forked tail, dorsal and anal fins, one flat triangle or two each
+  const flat = [
+    [0, 0, -0.14], [0, 0.07, -0.26], [0, 0.005, -0.205], [0, 0, -0.14], [0, 0.005, -0.205], [0, -0.07, -0.26],
+    [0, 0.04, 0.035], [0, 0.078, -0.03], [0, 0.036, -0.045], [0, -0.032, -0.05], [0, -0.055, -0.1], [0, -0.022, -0.1],
+  ].flat();
+  const fins = new THREE.BufferGeometry();
+  fins.setAttribute('position', new THREE.Float32BufferAttribute(flat, 3));
+  fins.setAttribute('normal', new THREE.Float32BufferAttribute(flat.map((_, i) => (i % 3 ? 0 : 1)), 3));
+  const g = mergeGeometries([body.toNonIndexed(), fins]);
+  g.setAttribute('aPhase', new THREE.InstancedBufferAttribute(Float32Array.from({ length: COUNT }, scenery.rand), 1));
   return g;
 }
+
+const TAIL_WAG: WaterSurface = {
+  vertexHead: 'attribute float aPhase;\nvarying vec3 vFish;',
+  deform: /* glsl */ `
+    vFish = p;
+    float beat = uTime * 16.0 + aPhase * 6.2831 + p.z * 18.0, swing = smoothstep(0.06, -0.25, p.z) * 0.045;
+    p.x += sin(beat) * swing;
+    n.z -= cos(beat) * swing * 18.0 * n.x;`,
+};
+
+// Blue-green back, a line of dark spots and mirrored silver sides.
+const SCALES = /* glsl */ `
+  float back = smoothstep(0.004, 0.03, vFish.y), scale = texture2D(uNoise, vFish.zy * 9.0).a;
+  vec3 col = mix(vec3(0.86, 0.91, 0.93), vec3(0.12, 0.31, 0.4), back) * (0.85 + 0.3 * scale);
+  float spots = smoothstep(0.009, 0.005, length(vec2(mod(vFish.z, 0.034) - 0.017, vFish.y - 0.013))) * step(-0.08, vFish.z) * step(vFish.z, 0.09);
+  col *= 1.0 - 0.6 * spots;
+  float eye = length(vFish.zy - vec2(0.128, 0.006));
+  col = mix(col, vec3(0.02), smoothstep(0.0095, 0.0075, eye));
+  diffuseColor.rgb = col;
+  gloss = 0.75 * (1.0 - 0.75 * back);`;
 
 export type School = ReturnType<typeof createSchool>;
 
 /** A school of baitfish steered as boids, scattering from the shark. */
 export function createSchool(scene: THREE.Scene, view: View, shark: SharkPoints) {
   const geo = fishGeometry();
-  const fishTime = { value: 0 };
-  const material = new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.55, roughness: 0.35, side: THREE.DoubleSide });
-  material.onBeforeCompile = (sh) => {
-    sh.uniforms.uTime = fishTime;
-    sh.vertexShader =
-      'attribute float aPhase;\nuniform float uTime;\n' +
-      sh.vertexShader.replace(
-        '#include <begin_vertex>',
-        `#include <begin_vertex>
-      transformed.x += sin(uTime * 16.0 + aPhase * 6.2831 + position.z * 18.0) * smoothstep(0.06, -0.25, position.z) * 0.045;`,
-      );
-  };
+  const material = underwater(new THREE.MeshStandardMaterial({ roughness: 0.3, metalness: 0.15, side: THREE.DoubleSide }), {
+    ...TAIL_WAG, fragmentHead: 'varying vec3 vFish;', surface: SCALES,
+  });
   const mesh = new THREE.InstancedMesh(geo, material, COUNT);
+  mesh.customDepthMaterial = shadowMaterial(TAIL_WAG);
+  mesh.castShadow = true;
   mesh.frustumCulled = false;
   scene.add(mesh);
 
   const fishes: Fish[] = [];
   for (let i = 0; i < COUNT; i++) {
     fishes.push({
-      p: new THREE.Vector3(rr(-2, 2), rr(-4.2, -2.6), rr(-8, -5)),
+      p: new THREE.Vector3(rr(-2.6, 2.6), rr(-4.6, -2.4), rr(-8.5, -4.5)),
       v: new THREE.Vector3(rr(-0.5, 0.5), 0, 1).setLength(1.4),
       alive: true,
       back: 0,
@@ -85,7 +101,6 @@ export function createSchool(scene: THREE.Scene, view: View, shark: SharkPoints)
   }
 
   function update(dt: number, t: number): void {
-    fishTime.value = t;
     home.set(Math.min(view.patrolAmpX, 6) * 0.8 * Math.sin(t * 0.06 + 2), -3.3 + 1.1 * Math.sin(t * 0.1), -6.5 + 2.6 * Math.sin(t * 0.08 + 1));
     center.set(0, 0, 0);
     avg.set(0, 0, 0);
@@ -111,8 +126,8 @@ export function createSchool(scene: THREE.Scene, view: View, shark: SharkPoints)
         const g = fishes[j];
         if (j === i || !g.alive) continue;
         const dx = f.p.x - g.p.x, dy = f.p.y - g.p.y, dz = f.p.z - g.p.z, d2 = dx * dx + dy * dy + dz * dz;
-        if (d2 < 0.12 && d2 > 1e-6) {
-          const k = (0.12 - d2) * 30;
+        if (d2 < CROWDED2 && d2 > 1e-6) {
+          const k = (CROWDED2 - d2) * 30;
           steer.x += dx * k;
           steer.y += dy * k;
           steer.z += dz * k;
